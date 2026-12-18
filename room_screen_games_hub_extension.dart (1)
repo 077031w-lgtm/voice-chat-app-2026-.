@@ -1,0 +1,25 @@
+import 'package:flutter/material.dart';
+import 'package:voice_chat_app/managers/games_hub_manager.dart';
+import 'package:voice_chat_app/screens/room_screen.dart';
+import 'package:voice_chat_app/widgets/games_hub_launch_button.dart';
+import 'package:voice_chat_app/widgets/games_hub_sheet.dart';
+
+/// Extension on _RoomScreenState to handle Games Hub UI integration
+/// cleanly in a separate file, bypassing the main file size limit.
+extension RoomScreenGamesHubExtension on State<RoomScreen> {
+  /// Opens the Games Hub bottom sheet using the provided GamesHubController.
+  void openGamesHubModal(GamesHubController controller) {
+    GamesHubBottomSheet.show(context, controller: controller);
+  }
+
+  /// Builds the Games Hub launch button widget for the room bottom control bar.
+  Widget buildGamesHubButton(GamesHubController controller) {
+    return GamesHubLaunchButton(
+      controller: controller,
+      onBeforeOpen: () {
+        // Optional pre-open hook: e.g. dismissing keyboard or extra logging
+        FocusScope.of(context).unfocus();
+      },
+    );
+  }
+}
