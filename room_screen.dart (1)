@@ -1,0 +1,1569 @@
+import 'dart:async';
+import 'package:flutter/material.dart';
+import 'package:voice_chat_app/managers/games_hub_manager.dart';
+import 'package:voice_chat_app/managers/voice_room_manager.dart';
+import 'package:voice_chat_app/widgets/games_hub_sheet.dart';
+  
+/// شاشة الغرفة الصوتية الرئيسية المربوطة منطقياً بالكامل مع VoiceRoomManager
+class RoomScreen extends StatefulWidget {
+ final VoiceRoomManager manager;
+  
+ const RoomScreen({
+ Key? key,
+ required this.manager,
+ }) : super(key: key);
+  
+ @override
+ State<RoomScreen> createState() => _RoomScreenState();
+}
+  
+class _RoomScreenState extends State<RoomScreen> {
+ late final GamesHubController _gamesHubController;
+ final AudioLevelController _audioController = AudioLevelController();
+ final TextEditingController _chatInputController = TextEditingController();
+ final ScrollController _chatScrollController = ScrollController();
+  
+ StreamSubscription<Map<int, double>>? _audioSubscription;
+ StreamSubscription<String>? _toastSubscription;
+ StreamSubscription<GiftTransaction>? _giftAnimSubscription;
+ StreamSubscription<GameRoundResult>? _gameResultSubscription;
+ StreamSubscription<RoomChatMessage>? _chatStreamSubscription;
+ StreamSubscription<String>? _roomClosedSubscription;
+  
+ double _speakerOutputVolume = 0.85;
+ GiftTransaction? _activeGiftBanner;
+ Timer? _giftBannerTimer;
+ GameRoundResult? _activeGameBanner;
+ Timer? _gameBannerTimer;
+  
+ VoiceRoomManager get _manager => widget.manager;
+  
+ @override
+ void initState() {
+ super.initState();
+ _gamesHubController = GamesHubController(roomManager: _manager);
+  
+ // 1. الاستماع لتغييرات الحالة المركزية في VoiceRoomManager
+ _manager.addListener(_onManagerStateChanged);
+  
+ // 2. الاستماع لتنبيهات النظام والأخطاء الفورية (Toast Stream)
+ _toastSubscription = _manager.toastStream.listen((message) {
+ _showSnackBar(message);
+ });
+  
+ // 3. الاستماع لتدفق الرسوم المتحركة للهدايا الافتراضية
+ _giftAnimSubscription = _manager.giftAnimationStream.listen((tx) {
+ if (!mounted) return;
+ _giftBannerTimer?.cancel();
+ setState(() => _activeGiftBanner = tx);
+ _giftBannerTimer = Timer(const Duration(seconds: 4), () {
+ if (mounted) {
+ setState(() => _activeGiftBanner = null);
+ }
+ });
+ });
+  
+ // 3.5 الاستماع لنتائج ألعاب الحظ وماكس الحظ لعرض بانر الفوز
+ _gameResultSubscription = _manager.gameResultStream.listen((round) {
+ if (!mounted || !round.isWin) return;
+ _gameBannerTimer?.cancel();
+ setState(() => _activeGameBanner = round);
+ _gameBannerTimer = Timer(const Duration(seconds: 4), () {
+ if (mounted) {
+ setState(() => _activeGameBanner = null);
+ }
+ });
+ });
+  
+ // 4. الاستماع للرسائل الواردة للتمرير التلقائي عند فتح نافذة الدردشة
+ _chatStreamSubscription = _manager.chatController.messageStream.listen((_) {
+ if (_manager.chatController.isChatSheetOpen) {
+ WidgetsBinding.instance.addPostFrameCallback((_) {
+ if (_chatScrollController.hasClients) {
+ _chatScrollController.animateTo(
+ _chatScrollController.position.maxScrollExtent,
+ duration: const Duration(milliseconds: 220),
+ curve: Curves.easeOut,
+ );
+ }
+ });
+ }
+ });
+  
+ // 5. الاستماع لإغلاق الغرفة أو استبعاد المستخدم للخروج الآمن
+ _roomClosedSubscription = _manager.roomClosedStream.listen((reason) {
+ if (!mounted) return;
+ _showSnackBar(reason);
+ Navigator.of(context).maybePop();
+ });
+  
+ // 6. ربط مؤشرات الصوت المعزولة لكل مقعد عبر ValueNotifier دون إعادة بناء الشاشة بالكامل
+ _audioController.startSimulation(() => _manager.seats);
+ _audioSubscription = _audioController.levelsStream.listen((levelsMap) {
+ if (!mounted) return;
+ _manager.updateAudioLevels(levelsMap);
+ });
+  
+ // 7. التهيئة المتوازية للغرفة (الغرفة + المشاركون + المقاعد + الهدايا + المحفظة + الدردشة)
+ WidgetsBinding.instance.addPostFrameCallback((_) {
+ _manager.initializeRoom();
+ });
+ }
+  
+ void _onManagerStateChanged() {
+ if (mounted) {
+ setState(() {});
+ }
+ }
+  
+ @override
+ void dispose() {
+ _gamesHubController.dispose();
+ _manager.removeListener(_onManagerStateChanged);
+ _audioSubscription?.cancel();
+ _toastSubscription?.cancel();
+ _giftAnimSubscription?.cancel();
+ _gameResultSubscription?.cancel();
+ _chatStreamSubscription?.cancel();
+ _roomClosedSubscription?.cancel();
+ _giftBannerTimer?.cancel();
+ _gameBannerTimer?.cancel();
+ _audioController.dispose();
+ _chatInputController.dispose();
+ _chatScrollController.dispose();
+ super.dispose();
+ }
+  
+ // -------------------- منطق التفاعل مع المقاعد (مع تأكيد النزول/الإنزال) --------------------
+  
+ Future<bool> _confirmSeatVacate(Seat seat) async {
+ final isSelf = seat.userId == _manager.currentUserId;
+ final confirmed = await showDialog<bool>(
+ context: context,
+ builder: (ctx) => AlertDialog(
+ title: Text(isSelf ? 'تأكيد النزول من المقعد' : 'تأكيد إنزال المتحدث'),
+ content: Text(
+ isSelf
+ ? 'هل تريد النزول من المقعد رقم ${seat.id} والعودة إلى قائمة المستمعين؟'
+ : 'هل تريد إنزال ${seat.userName ?? "المتحدث"} من المقعد رقم ${seat.id}؟',
+ ),
+ actions: [
+ TextButton(
+ onPressed: () => Navigator.pop(ctx, false),
+ child: const Text('إلغاء'),
+ ),
+ ElevatedButton(
+ style: ElevatedButton.styleFrom(backgroundColor: Colors.red),
+ onPressed: () => Navigator.pop(ctx, true),
+ child: Text(isSelf ? 'نزول' : 'إنزال'),
+ ),
+ ],
+ ),
+ );
+ return confirmed == true;
+ }
+  
+ Future<void> _onSeatTap(Seat seat) async {
+ if (_manager.isRoomEnded) {
+ _showSnackBar('تم إنهاء الغرفة الصوتية');
+ return;
+ }
+  
+ if (seat.isOccupied) {
+ if (_manager.isHost || seat.userId == _manager.currentUserId) {
+ final confirmed = await _confirmSeatVacate(seat);
+ if (confirmed) {
+ await _manager.vacateSeat(seat.id);
+ }
+ } else {
+ _showSendGiftBottomSheet(seat);
+ }
+ return;
+ }
+  
+ // المقعد شاغر:
+ if (seat.isLocked && !_manager.isHost) {
+ _showSnackBar('المقعد رقم ${seat.id} مقفل من قبل المشرف');
+ return;
+ }
+  
+ if (_manager.isCurrentUserOnSeat) {
+ await _manager.moveSeat(
+ userId: _manager.currentUserId,
+ targetSeatId: seat.id,
+ );
+ return;
+ }
+  
+ if (_manager.isHost) {
+ await _manager.assignSeat(
+ seatId: seat.id,
+ userId: _manager.currentUserId,
+ startMuted: false,
+ );
+ } else {
+ await _manager.toggleRaiseHand(preferredSeatId: seat.id);
+ }
+ }
+  
+ Future<void> _onSeatLongPress(Seat seat) async {
+ if (!_manager.isHost || _manager.isRoomEnded) return;
+ showModalBottomSheet(
+ context: context,
+ shape: const RoundedRectangleBorder(
+ borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+ ),
+ builder: (ctx) {
+ return SafeArea(
+ child: Column(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ ListTile(
+ title: Text(
+ 'خيارات المشرف - المقعد رقم ${seat.id}',
+ style: const TextStyle(fontWeight: FontWeight.bold),
+ ),
+ ),
+ const Divider(height: 1),
+ if (seat.isOccupied) ...[
+ ListTile(
+ leading: Icon(seat.isMuted ? Icons.mic : Icons.mic_off),
+ title: Text(seat.isMuted ? 'فتح المايكروفون' : 'كتم المايكروفون'),
+ onTap: () async {
+ Navigator.pop(ctx);
+ await _manager.toggleSeatMute(seat.id, isMuted: !seat.isMuted);
+ },
+ ),
+ ListTile(
+ leading: const Icon(Icons.person_remove, color: Colors.red),
+ title: const Text('إنزال المتحدث وإخلاء المقعد'),
+ onTap: () async {
+ Navigator.pop(ctx);
+ final confirmed = await _confirmSeatVacate(seat);
+ if (confirmed) {
+ await _manager.vacateSeat(seat.id);
+ }
+ },
+ ),
+ ] else ...[
+ ListTile(
+ leading: Icon(seat.isLocked ? Icons.lock_open : Icons.lock),
+ title: Text(seat.isLocked ? 'فتح المقعد' : 'قفل المقعد'),
+ onTap: () async {
+ Navigator.pop(ctx);
+ await _manager.toggleSeatLock(seat.id, isLocked: !seat.isLocked);
+ },
+ ),
+ ],
+ ],
+ ),
+ );
+ },
+ );
+ }
+  
+ Future<void> _onToggleMic(Seat seat) async {
+ if (!seat.isOccupied || _manager.isRoomEnded) return;
+ if (_manager.isHost || seat.userId == _manager.currentUserId) {
+ await _manager.toggleSeatMute(seat.id, isMuted: !seat.isMuted);
+ }
+ }
+  
+ // -------------------- إعدادات الغرفة والمشاركين (دورة حياة الغرفة) --------------------
+  
+ void _showRoomManagementSheet() {
+ final titleController = TextEditingController(text: _manager.room.title);
+ RoomVisibility selectedVisibility = _manager.room.visibility;
+  
+ showModalBottomSheet(
+ context: context,
+ isScrollControlled: true,
+ shape: const RoundedRectangleBorder(
+ borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+ ),
+ builder: (ctx) {
+ return StatefulBuilder(
+ builder: (ctx, setModalState) {
+ return AnimatedBuilder(
+ animation: _manager,
+ builder: (ctx, _) {
+ final participants = _manager.participants;
+ return Padding(
+ padding: EdgeInsets.only(
+ left: 16,
+ right: 16,
+ top: 16,
+ bottom: MediaQuery.of(ctx).viewInsets.bottom + 16,
+ ),
+ child: Column(
+ mainAxisSize: MainAxisSize.min,
+ crossAxisAlignment: CrossAxisAlignment.start,
+ children: [
+ Row(
+ mainAxisAlignment: MainAxisAlignment.spaceBetween,
+ children: [
+ Text(
+ 'إدارة الغرفة والمشاركين (${_manager.participantCount})',
+ style: const TextStyle(
+ fontSize: 16,
+ fontWeight: FontWeight.bold,
+ ),
+ ),
+ if (_manager.isHost)
+ TextButton.icon(
+ onPressed: () async {
+ Navigator.pop(ctx);
+ await _manager.endRoom();
+ },
+ icon: const Icon(Icons.power_settings_new, color: Colors.red),
+ label: const Text(
+ 'إنهاء الغرفة',
+ style: TextStyle(color: Colors.red),
+ ),
+ ),
+ ],
+ ),
+ const Divider(),
+ if (_manager.isHost) ...[
+ TextField(
+ controller: titleController,
+ decoration: const InputDecoration(
+ labelText: 'عنوان الغرفة الصوتية',
+ border: OutlineInputBorder(),
+ ),
+ ),
+ const SizedBox(height: 10),
+ Row(
+ children: [
+ ChoiceChip(
+ label: const Text('غرفة عامة'),
+ selected: selectedVisibility == RoomVisibility.publicRoom,
+ onSelected: (_) {
+ setModalState(() {
+ selectedVisibility = RoomVisibility.publicRoom;
+ });
+ },
+ ),
+ const SizedBox(width: 8),
+ ChoiceChip(
+ label: const Text('غرفة خاصة'),
+ selected: selectedVisibility == RoomVisibility.privateRoom,
+ onSelected: (_) {
+ setModalState(() {
+ selectedVisibility = RoomVisibility.privateRoom;
+ });
+ },
+ ),
+ const Spacer(),
+ ElevatedButton(
+ onPressed: () async {
+ Navigator.pop(ctx);
+ await _manager.updateRoomSettings(
+ title: titleController.text,
+ visibility: selectedVisibility,
+ );
+ },
+ child: const Text('حفظ'),
+ ),
+ ],
+ ),
+ const Divider(),
+ ],
+ if (participants.isEmpty)
+ const Padding(
+ padding: EdgeInsets.symmetric(vertical: 12),
+ child: Text('لا توجد قائمة مشاركين مفصلة متاحة حالياً'),
+ )
+ else
+ ConstrainedBox(
+ constraints: const BoxConstraints(maxHeight: 220),
+ child: ListView.builder(
+ shrinkWrap: true,
+ itemCount: participants.length,
+ itemBuilder: (_, idx) {
+ final p = participants[idx];
+ final isMe = p.userId == _manager.currentUserId;
+ return ListTile(
+ dense: true,
+ leading: const CircleAvatar(
+ radius: 16,
+ child: Icon(Icons.person, size: 18),
+ ),
+ title: Text(p.userName),
+ subtitle: Text(p.isHost ? 'مشرف' : 'مشارك'),
+ trailing: (_manager.isHost && !isMe)
+ ? Row(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ IconButton(
+ icon: Icon(
+ p.isHandRaiseBlocked
+ ? Icons.pan_tool_outlined
+ : Icons.pan_tool,
+ color: p.isHandRaiseBlocked
+ ? Colors.grey
+ : Colors.orange,
+ ),
+ tooltip: p.isHandRaiseBlocked
+ ? 'السماح برفع اليد'
+ : 'منع من رفع اليد',
+ onPressed: () =>
+ _manager.setParticipantHandRaiseBlocked(
+ p.userId,
+ blocked: !p.isHandRaiseBlocked,
+ ),
+ ),
+ IconButton(
+ icon: const Icon(
+ Icons.block,
+ color: Colors.red,
+ ),
+ tooltip: 'طرد من الغرفة',
+ onPressed: () =>
+ _manager.kickParticipant(p.userId),
+ ),
+ ],
+ )
+ : null,
+ );
+ },
+ ),
+ ),
+ ],
+ ),
+ );
+ },
+ );
+ },
+ );
+ },
+ ).whenComplete(titleController.dispose);
+ }
+  
+ // -------------------- نافذة طلبات الصعود للمقاعد (للمشرف) --------------------
+  
+ void _showRequestsBottomSheet() {
+ showModalBottomSheet(
+ context: context,
+ shape: const RoundedRectangleBorder(
+ borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+ ),
+ builder: (context) {
+ return AnimatedBuilder(
+ animation: _manager,
+ builder: (context, _) {
+ final requests = _manager.seatRequests;
+ return Padding(
+ padding: const EdgeInsets.all(16.0),
+ child: Column(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ Row(
+ mainAxisAlignment: MainAxisAlignment.spaceBetween,
+ children: [
+ Text(
+ 'طلبات الصعود للمقاعد (${requests.length})',
+ style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+ ),
+ if (_manager.isInitializing)
+ const SizedBox(
+ width: 18,
+ height: 18,
+ child: CircularProgressIndicator(strokeWidth: 2),
+ ),
+ ],
+ ),
+ const Divider(),
+ if (requests.isEmpty)
+ const Padding(
+ padding: EdgeInsets.symmetric(vertical: 24.0),
+ child: Text('لا توجد طلبات صعود في الطابور حالياً'),
+ )
+ else
+ Flexible(
+ child: ListView.builder(
+ shrinkWrap: true,
+ itemCount: requests.length,
+ itemBuilder: (context, index) {
+ final req = requests[index];
+ final reqId = req.requestId ?? req.userId;
+ return ListTile(
+ leading: const CircleAvatar(child: Icon(Icons.pan_tool)),
+ title: Text(req.userName),
+ subtitle: Text(
+ req.preferredSeatId != null
+ ? 'يطلب المقعد رقم ${req.preferredSeatId}'
+ : 'يطلب أي مقعد متاح',
+ ),
+ trailing: Row(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ IconButton(
+ icon: const Icon(Icons.check_circle, color: Colors.green),
+ tooltip: 'قبول',
+ onPressed: () => _manager.approveSeatRequest(
+ reqId,
+ targetSeatId: req.preferredSeatId,
+ ),
+ ),
+ IconButton(
+ icon: const Icon(Icons.cancel, color: Colors.red),
+ tooltip: 'رفض',
+ onPressed: () => _manager.rejectSeatRequest(reqId),
+ ),
+ ],
+ ),
+ );
+ },
+ ),
+ ),
+ ],
+ ),
+ );
+ },
+ );
+ },
+ );
+ }
+  
+ // -------------------- نافذة الدردشة النصية الحية (Real-Time Room Chat) --------------------
+  
+ void _showChatBottomSheet() {
+ _manager.chatController.setChatSheetOpen(true);
+ showModalBottomSheet(
+ context: context,
+ isScrollControlled: true,
+ shape: const RoundedRectangleBorder(
+ borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+ ),
+ builder: (context) {
+ return AnimatedBuilder(
+ animation: _manager,
+ builder: (context, _) {
+ final chat = _manager.chatController;
+ final messages = chat.messages.where((m) => !m.isDeleted).toList();
+ final pinned = chat.pinnedMessage;
+ final replyingTo = chat.replyingTo;
+ final canSend = (!chat.isRoomChatMuted || _manager.isHost) &&
+ !_manager.isRoomEnded;
+  
+ return Padding(
+ padding: EdgeInsets.only(
+ bottom: MediaQuery.of(context).viewInsets.bottom,
+ ),
+ child: SizedBox(
+ height: MediaQuery.of(context).size.height * 0.62,
+ child: Column(
+ children: [
+ Padding(
+ padding: const EdgeInsets.fromLTRB(16, 12, 8, 8),
+ child: Row(
+ children: [
+ const Icon(Icons.chat_bubble_outline, color: Colors.blue),
+ const SizedBox(width: 8),
+ const Expanded(
+ child: Text(
+ 'الدردشة الحية للغرفة',
+ style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+ ),
+ ),
+ IconButton(
+ icon: const Icon(Icons.close),
+ onPressed: () => Navigator.pop(context),
+ ),
+ ],
+ ),
+ ),
+ if (pinned != null && !pinned.isDeleted)
+ Container(
+ width: double.infinity,
+ color: Colors.amber.shade50,
+ padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+ child: Row(
+ children: [
+ const Icon(Icons.push_pin, size: 16, color: Colors.amber),
+ const SizedBox(width: 8),
+ Expanded(
+ child: Text(
+ '${pinned.senderName}: ${pinned.text}',
+ maxLines: 1,
+ overflow: TextOverflow.ellipsis,
+ style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
+ ),
+ ),
+ if (_manager.isHost)
+ GestureDetector(
+ onTap: () => _manager.pinOrUnpinMessage(pinned),
+ child: const Icon(Icons.close, size: 16),
+ ),
+ ],
+ ),
+ ),
+ const Divider(height: 1),
+ Expanded(
+ child: messages.isEmpty
+ ? const Center(child: Text('لا توجد رسائل بعد، ابدأ المحادثة!'))
+ : ListView.builder(
+ controller: _chatScrollController,
+ padding: const EdgeInsets.all(12),
+ itemCount: messages.length,
+ itemBuilder: (context, index) {
+ final msg = messages[index];
+ return _buildChatMessageTile(msg);
+ },
+ ),
+ ),
+ if (replyingTo != null)
+ Container(
+ color: Colors.blue.shade50,
+ padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+ child: Row(
+ children: [
+ const Icon(Icons.reply, size: 16, color: Colors.blue),
+ const SizedBox(width: 6),
+ Expanded(
+ child: Text(
+ 'رد على ${replyingTo.senderName}: ${replyingTo.text}',
+ maxLines: 1,
+ overflow: TextOverflow.ellipsis,
+ style: const TextStyle(fontSize: 12),
+ ),
+ ),
+ GestureDetector(
+ onTap: () => chat.setReplyTarget(null),
+ child: const Icon(Icons.close, size: 16),
+ ),
+ ],
+ ),
+ ),
+ SafeArea(
+ top: false,
+ child: Padding(
+ padding: const EdgeInsets.all(10.0),
+ child: Row(
+ children: [
+ Expanded(
+ child: TextField(
+ controller: _chatInputController,
+ enabled: canSend,
+ textInputAction: TextInputAction.send,
+ onSubmitted: (_) => _handleSendChat(),
+ decoration: InputDecoration(
+ hintText: canSend
+ ? 'اكتب رسالة للغرفة...'
+ : 'الدردشة مقفلة من قبل المشرف',
+ contentPadding: const EdgeInsets.symmetric(
+ horizontal: 14,
+ vertical: 10,
+ ),
+ border: OutlineInputBorder(
+ borderRadius: BorderRadius.circular(24),
+ ),
+ ),
+ ),
+ ),
+ const SizedBox(width: 8),
+ CircleAvatar(
+ backgroundColor: canSend ? Colors.blue : Colors.grey,
+ child: IconButton(
+ icon: const Icon(Icons.send, color: Colors.white, size: 18),
+ onPressed: canSend ? _handleSendChat : null,
+ ),
+ ),
+ ],
+ ),
+ ),
+ ),
+ ],
+ ),
+ ),
+ );
+ },
+ );
+ },
+ ).whenComplete(() {
+ _manager.chatController.setChatSheetOpen(false);
+ });
+ }
+  
+ Future<void> _handleSendChat() async {
+ final text = _chatInputController.text;
+ if (text.trim().isEmpty) return;
+ _chatInputController.clear();
+ await _manager.sendChatMessage(text);
+ }
+  
+ Widget _buildChatMessageTile(RoomChatMessage msg) {
+ if (msg.type == RoomMessageType.system ||
+     msg.type == RoomMessageType.giftNotice ||
+     msg.type == RoomMessageType.gameNotice) {
+ final isGift = msg.type == RoomMessageType.giftNotice;
+ final isGame = msg.type == RoomMessageType.gameNotice;
+ return Container(
+ margin: const EdgeInsets.symmetric(vertical: 4),
+ padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+ decoration: BoxDecoration(
+ color: isGift
+     ? Colors.amber.shade100
+     : (isGame ? Colors.deepPurple.shade50 : Colors.grey.shade200),
+ borderRadius: BorderRadius.circular(12),
+ ),
+ child: Text(
+ isGift ? 'ð ${msg.senderName} ${msg.text}' : msg.text,
+ textAlign: TextAlign.center,
+ style: TextStyle(
+ fontSize: 12,
+ fontWeight: FontWeight.w600,
+ color: isGift
+     ? Colors.deepOrange.shade900
+     : (isGame ? Colors.deepPurple.shade900 : Colors.grey.shade800),
+ ),
+ ),
+ );
+ }
+  
+ final isMe = msg.senderId == _manager.currentUserId;
+ final roleBadge = msg.senderRole == RoomSenderRole.host
+ ? 'مشرف'
+ : (msg.senderRole == RoomSenderRole.speaker
+ ? 'متحدث${msg.seatNumber != null ? " #${msg.seatNumber}" : ""}'
+ : 'مستمع');
+  
+ return GestureDetector(
+ onLongPress: () => _showChatMessageActions(msg),
+ child: Align(
+ alignment: isMe ? AlignmentDirectional.centerEnd : AlignmentDirectional.centerStart,
+ child: Container(
+ margin: const EdgeInsets.symmetric(vertical: 4),
+ padding: const EdgeInsets.all(10),
+ constraints: const BoxConstraints(maxWidth: 280),
+ decoration: BoxDecoration(
+ color: isMe ? Colors.blue.shade600 : Colors.grey.shade100,
+ borderRadius: BorderRadius.circular(14),
+ border: msg.isPinned ? Border.all(color: Colors.amber, width: 1.5) : null,
+ ),
+ child: Column(
+ crossAxisAlignment: CrossAxisAlignment.start,
+ children: [
+ Row(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ Text(
+ msg.senderName,
+ style: TextStyle(
+ fontSize: 11,
+ fontWeight: FontWeight.bold,
+ color: isMe ? Colors.white : Colors.blue.shade900,
+ ),
+ ),
+ const SizedBox(width: 6),
+ Container(
+ padding: const EdgeInsets.symmetric(horizontal: 5, vertical: 1),
+ decoration: BoxDecoration(
+ color: isMe ? Colors.white24 : Colors.blue.shade50,
+ borderRadius: BorderRadius.circular(6),
+ ),
+ child: Text(
+ roleBadge,
+ style: TextStyle(
+ fontSize: 10,
+ color: isMe ? Colors.white : Colors.blue.shade800,
+ ),
+ ),
+ ),
+ ],
+ ),
+ if (msg.replyToSnippet != null) ...[
+ const SizedBox(height: 4),
+ Container(
+ padding: const EdgeInsets.all(6),
+ decoration: BoxDecoration(
+ color: isMe ? Colors.black26 : Colors.grey.shade300,
+ borderRadius: BorderRadius.circular(8),
+ ),
+ child: Text(
+ '${msg.replyToSenderName ?? ""}: ${msg.replyToSnippet}',
+ maxLines: 1,
+ overflow: TextOverflow.ellipsis,
+ style: TextStyle(
+ fontSize: 11,
+ color: isMe ? Colors.white70 : Colors.black87,
+ ),
+ ),
+ ),
+ ],
+ const SizedBox(height: 4),
+ Text(
+ msg.text,
+ style: TextStyle(
+ fontSize: 13.5,
+ color: isMe ? Colors.white : Colors.black87,
+ ),
+ ),
+ ],
+ ),
+ ),
+ ),
+ );
+ }
+  
+ void _showChatMessageActions(RoomChatMessage msg) {
+ showModalBottomSheet(
+ context: context,
+ builder: (ctx) {
+ return SafeArea(
+ child: Column(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ ListTile(
+ leading: const Icon(Icons.reply),
+ title: const Text('رد على الرسالة'),
+ onTap: () {
+ Navigator.pop(ctx);
+ _manager.chatController.setReplyTarget(msg);
+ },
+ ),
+ if (_manager.isHost) ...[
+ ListTile(
+ leading: const Icon(Icons.push_pin),
+ title: Text(msg.isPinned ? 'إلغاء تثبيت الرسالة' : 'تثبيت الرسالة'),
+ onTap: () async {
+ Navigator.pop(ctx);
+ await _manager.pinOrUnpinMessage(msg);
+ },
+ ),
+ ListTile(
+ leading: const Icon(Icons.delete_outline, color: Colors.red),
+ title: const Text('حذف الرسالة'),
+ onTap: () async {
+ Navigator.pop(ctx);
+ await _manager.removeChatMessage(msg.id);
+ },
+ ),
+ ],
+ ],
+ ),
+ );
+ },
+ );
+ }
+  
+ // -------------------- نافذة مركز الهدايا (عادية، ماكس الحظ، CP، دولة العلم) --------------------
+  
+ String _giftCategoryLabel(GiftCategory category) {
+   switch (category) {
+     case GiftCategory.standard:
+       return 'هدايا عادية';
+     case GiftCategory.maxLuck:
+       return 'ماكس الحظ';
+     case GiftCategory.cp:
+       return 'هدايا CP';
+     case GiftCategory.countryFlag:
+       return 'دولة العلم';
+   }
+ }
+  
+ void _showSendGiftBottomSheet(Seat targetSeat) {
+   final catalog = _manager.giftCatalog;
+   if (catalog.isEmpty) {
+     _showSnackBar('كتالوج الهدايا غير متاح حالياً');
+     return;
+   }
+  
+   GiftCategory selectedCategory = GiftCategory.standard;
+   String selectedCountryCode = 'IQ';
+   const List<Map<String, String>> supportedCountries = [
+     {'code': 'IQ', 'name': 'العراق', 'flag': 'ð®ð¶'},
+     {'code': 'SA', 'name': 'السعودية', 'flag': 'ð¸ð¦'},
+     {'code': 'AE', 'name': 'الإمارات', 'flag': 'ð¦ðª'},
+     {'code': 'EG', 'name': 'مصر', 'flag': 'ðªð¬'},
+     {'code': 'JO', 'name': 'الأردن', 'flag': 'ð¯ð´'},
+   ];
+  
+   showModalBottomSheet(
+     context: context,
+     isScrollControlled: true,
+     shape: const RoundedRectangleBorder(
+       borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+     ),
+     builder: (ctx) {
+       return StatefulBuilder(
+         builder: (ctx, setModalState) {
+           final filtered = _manager.giftsByCategory(selectedCategory);
+           final displayedGifts =
+               filtered.isNotEmpty ? filtered : _manager.giftCatalog;
+  
+           return Padding(
+             padding: const EdgeInsets.all(16.0),
+             child: Column(
+               mainAxisSize: MainAxisSize.min,
+               crossAxisAlignment: CrossAxisAlignment.start,
+               children: [
+                 Row(
+                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                   children: [
+                     Expanded(
+                       child: Text(
+                         'إرسال هدية إلى ${targetSeat.userName ?? "المتحدث"}',
+                         style: const TextStyle(
+                             fontSize: 15, fontWeight: FontWeight.bold),
+                       ),
+                     ),
+                     Chip(
+                       avatar: const Icon(Icons.monetization_on,
+                           color: Colors.amber, size: 18),
+                       label: Text('${_manager.coinBalance}'),
+                     ),
+                   ],
+                 ),
+                 const SizedBox(height: 8),
+                 SingleChildScrollView(
+                   scrollDirection: Axis.horizontal,
+                   child: Row(
+                     children: GiftCategory.values.map((cat) {
+                       final isSelected = selectedCategory == cat;
+                       return Padding(
+                         padding: const EdgeInsets.only(left: 6),
+                         child: ChoiceChip(
+                           label: Text(_giftCategoryLabel(cat)),
+                           selected: isSelected,
+                           onSelected: (_) {
+                             setModalState(() => selectedCategory = cat);
+                           },
+                         ),
+                       );
+                     }).toList(),
+                   ),
+                 ),
+                 if (selectedCategory == GiftCategory.countryFlag) ...[
+                   const SizedBox(height: 8),
+                   SingleChildScrollView(
+                     scrollDirection: Axis.horizontal,
+                     child: Row(
+                       children: supportedCountries.map((c) {
+                         final code = c['code']!;
+                         return Padding(
+                           padding: const EdgeInsets.only(left: 6),
+                           child: FilterChip(
+                             label: Text('${c['flag']} ${c['name']}'),
+                             selected: selectedCountryCode == code,
+                             onSelected: (_) {
+                               setModalState(
+                                   () => selectedCountryCode = code);
+                             },
+                           ),
+                         );
+                       }).toList(),
+                     ),
+                   ),
+                 ],
+                 if (selectedCategory == GiftCategory.cp &&
+                     _manager.cpRelations.isNotEmpty) ...[
+                   const SizedBox(height: 6),
+                   Text(
+                     'أعلى ثنائي CP: ${_manager.cpRelations.first.userAName} ❤️ ${_manager.cpRelations.first.userBName} (${_manager.cpRelations.first.affinityScore} نقطة)',
+                     style: TextStyle(
+                         fontSize: 11.5,
+                         color: Colors.pink.shade700,
+                         fontWeight: FontWeight.w600),
+                   ),
+                 ],
+                 const Divider(),
+                 Wrap(
+                   spacing: 10,
+                   runSpacing: 10,
+                   children: displayedGifts.map((gift) {
+                     return InkWell(
+                       borderRadius: BorderRadius.circular(12),
+                       onTap: () async {
+                         Navigator.pop(ctx);
+                         await _manager.sendGift(
+                           targetSeatId: targetSeat.id,
+                           giftId: gift.id,
+                           countryCode: gift.category == GiftCategory.countryFlag
+                               ? (gift.countryCode ?? selectedCountryCode)
+                               : null,
+                           cpPartnerId: gift.category == GiftCategory.cp
+                               ? targetSeat.userId
+                               : null,
+                         );
+                       },
+                       child: Container(
+                         width: 102,
+                         padding: const EdgeInsets.all(8),
+                         decoration: BoxDecoration(
+                           border: Border.all(color: gift.accentColor),
+                           borderRadius: BorderRadius.circular(12),
+                         ),
+                         child: Column(
+                           children: [
+                             Text(gift.emoji,
+                                 style: const TextStyle(fontSize: 26)),
+                             const SizedBox(height: 4),
+                             Text(
+                               gift.name,
+                               maxLines: 1,
+                               overflow: TextOverflow.ellipsis,
+                               style: const TextStyle(
+                                   fontSize: 11.5, fontWeight: FontWeight.w600),
+                             ),
+                             Text(
+                               '${gift.coinCost} عملة',
+                               style: TextStyle(
+                                   fontSize: 10.5, color: Colors.grey.shade700),
+                             ),
+                           ],
+                         ),
+                       ),
+                     );
+                   }).toList(),
+                 ),
+                 if (_manager.countryFlagLeaderboard.isNotEmpty) ...[
+                   const Divider(),
+                   Text(
+                     'ترتيب أعلام الدول: ${_manager.countryFlagLeaderboard.take(3).map((e) => "${e.flagEmoji} ${e.countryName} (${e.totalScore})").join(" • ")}',
+                     style: const TextStyle(
+                         fontSize: 11.5, fontWeight: FontWeight.w600),
+                   ),
+                 ],
+               ],
+             ),
+           );
+         },
+       );
+     },
+   );
+ }
+  
+ // -------------------- نافذة الألعاب التفاعلية (ألعاب الحظ وماكس الحظ) --------------------
+  
+ void _showGamesBottomSheet() {
+   RoomGameType selectedTab = RoomGameType.luckGame;
+   int selectedBet = 50;
+   const List<int> quickBets = [10, 50, 100, 500];
+  
+   showModalBottomSheet(
+     context: context,
+     isScrollControlled: true,
+     shape: const RoundedRectangleBorder(
+       borderRadius: BorderRadius.vertical(top: Radius.circular(18)),
+     ),
+     builder: (ctx) {
+       return StatefulBuilder(
+         builder: (ctx, setModalState) {
+           return AnimatedBuilder(
+             animation: _manager,
+             builder: (ctx, _) {
+               final games = selectedTab == RoomGameType.luckGame
+                   ? _manager.luckGames
+                   : _manager.maxLuckGames;
+  
+               return Padding(
+                 padding: const EdgeInsets.all(16.0),
+                 child: Column(
+                   mainAxisSize: MainAxisSize.min,
+                   crossAxisAlignment: CrossAxisAlignment.start,
+                   children: [
+                     Row(
+                       mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                       children: [
+                         const Text(
+                           'مركز ألعاب الغرفة',
+                           style: TextStyle(
+                               fontSize: 16, fontWeight: FontWeight.bold),
+                         ),
+                         Chip(
+                           avatar: const Icon(Icons.monetization_on,
+                               color: Colors.amber, size: 18),
+                           label: Text('${_manager.coinBalance}'),
+                         ),
+                       ],
+                     ),
+                     const SizedBox(height: 8),
+                     Row(
+                       children: [
+                         ChoiceChip(
+                           label: const Text('ألعاب الحظ ð¡'),
+                           selected: selectedTab == RoomGameType.luckGame,
+                           onSelected: (_) {
+                             setModalState(() {
+                               selectedTab = RoomGameType.luckGame;
+                               selectedBet = 50;
+                             });
+                           },
+                         ),
+                         const SizedBox(width: 8),
+                         ChoiceChip(
+                           label: const Text('ماكس الحظ ð'),
+                           selected: selectedTab == RoomGameType.maxLuckGame,
+                           onSelected: (_) {
+                             setModalState(() {
+                               selectedTab = RoomGameType.maxLuckGame;
+                               selectedBet = 100;
+                             });
+                           },
+                         ),
+                       ],
+                     ),
+                     if (selectedTab == RoomGameType.maxLuckGame) ...[
+                       const SizedBox(height: 8),
+                       Container(
+                         width: double.infinity,
+                         padding: const EdgeInsets.symmetric(
+                             horizontal: 12, vertical: 8),
+                         decoration: BoxDecoration(
+                           color: Colors.amber.shade100,
+                           borderRadius: BorderRadius.circular(10),
+                         ),
+                         child: Text(
+                           'ð جائزة الجاكبوت الكبرى: ${_manager.maxLuckJackpotPool} عملة',
+                           style: TextStyle(
+                               fontWeight: FontWeight.bold,
+                               color: Colors.orange.shade900),
+                         ),
+                       ),
+                     ],
+                     const SizedBox(height: 10),
+                     Wrap(
+                       spacing: 8,
+                       children: quickBets.map((bet) {
+                         return ChoiceChip(
+                           label: Text('$bet عملة'),
+                           selected: selectedBet == bet,
+                           onSelected: (_) =>
+                               setModalState(() => selectedBet = bet),
+                         );
+                       }).toList(),
+                     ),
+                     const Divider(),
+                     ...games.map((game) {
+                       return ListTile(
+                         contentPadding: EdgeInsets.zero,
+                         leading: Text(game.emoji,
+                             style: const TextStyle(fontSize: 30)),
+                         title: Text(game.name,
+                             style: const TextStyle(
+                                 fontWeight: FontWeight.bold)),
+                         subtitle: Text(
+                             'المضاعفات: ${game.multipliers.map((m) => "×$m").join("، ")}'),
+                         trailing: ElevatedButton(
+                           onPressed: _manager.isGamePlaying
+                               ? null
+                               : () async {
+                                   await _manager.playLuckGame(
+                                     gameId: game.id,
+                                     betCoins: selectedBet,
+                                   );
+                                 },
+                           child: Text(_manager.isGamePlaying
+                               ? 'جاري السحب...'
+                               : 'العب ($selectedBet)'),
+                         ),
+                       );
+                     }),
+                     if (_manager.gameHistory.isNotEmpty) ...[
+                       const Divider(),
+                       Text(
+                         'آخر جولة: ${_manager.gameHistory.first.gameName} — ربح ${_manager.gameHistory.first.payoutCoins} عملة (×${_manager.gameHistory.first.multiplier})',
+                         style: const TextStyle(
+                             fontSize: 12, fontWeight: FontWeight.w600),
+                       ),
+                     ],
+                   ],
+                 ),
+               );
+             },
+           );
+         },
+       );
+     },
+   );
+ }
+  
+ // -------------------- إعدادات الصوت --------------------
+  
+ void _showAudioSettingsBottomSheet() {
+ showModalBottomSheet(
+ context: context,
+ shape: const RoundedRectangleBorder(
+ borderRadius: BorderRadius.vertical(top: Radius.circular(16)),
+ ),
+ builder: (context) {
+ return StatefulBuilder(
+ builder: (context, setModalState) {
+ final mySeatId = _manager.currentUserSeatId;
+ final mySeat = mySeatId != null
+ ? _manager.seats.firstWhere((s) => s.id == mySeatId)
+ : null;
+  
+ return Padding(
+ padding: const EdgeInsets.all(16.0),
+ child: Column(
+ mainAxisSize: MainAxisSize.min,
+ crossAxisAlignment: CrossAxisAlignment.start,
+ children: [
+ const Text(
+ 'إعدادات الصوت ومؤشر النشاط',
+ style: TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+ ),
+ const Divider(),
+ Row(
+ children: [
+ const Icon(Icons.volume_up, color: Colors.blue),
+ const SizedBox(width: 8),
+ const Text('صوت السماعة:'),
+ Expanded(
+ child: Slider(
+ value: _speakerOutputVolume,
+ onChanged: (val) {
+ setState(() => _speakerOutputVolume = val);
+ setModalState(() {});
+ },
+ ),
+ ),
+ Text('${(_speakerOutputVolume * 100).round()}%'),
+ ],
+ ),
+ if (mySeat != null)
+ Row(
+ children: [
+ const Icon(Icons.mic, color: Colors.green),
+ const SizedBox(width: 8),
+ const Text('حساسية المايك:'),
+ Expanded(
+ child: Slider(
+ value: mySeat.micGain,
+ onChanged: (val) {
+ setState(() => mySeat.micGain = val);
+ setModalState(() {});
+ },
+ ),
+ ),
+ Text('${(mySeat.micGain * 100).round()}%'),
+ ],
+ ),
+ SwitchListTile(
+ contentPadding: EdgeInsets.zero,
+ title: const Text('محاكاة نبضات الصوت الحية'),
+ subtitle: const Text('إظهار حركة المؤشر للمقاعد غير المكتومة'),
+ value: _audioController.isSimulatingAudio,
+ onChanged: (val) {
+ setState(() {
+ _audioController.isSimulatingAudio = val;
+ if (!val) {
+ _manager.updateAudioLevels(const <int, double>{});
+ }
+ });
+ setModalState(() {});
+ },
+ ),
+ ],
+ ),
+ );
+ },
+ );
+ },
+ );
+ }
+  
+ Future<void> _leaveRoom() async {
+ await _manager.leaveRoom();
+ if (mounted) {
+ Navigator.of(context).maybePop();
+ }
+ }
+  
+ void _showSnackBar(String message) {
+ if (!mounted) return;
+ ScaffoldMessenger.of(context).showSnackBar(
+ SnackBar(content: Text(message), duration: const Duration(seconds: 2)),
+ );
+ }
+  
+ @override
+ Widget build(BuildContext context) {
+ final seats = _manager.seats;
+ final seatRequests = _manager.seatRequests;
+ final unreadChatCount = _manager.chatController.unreadCount;
+  
+ return Scaffold(
+ appBar: AppBar(
+ title: Column(
+ mainAxisSize: MainAxisSize.min,
+ children: [
+ Text(
+ _manager.room.title,
+ style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
+ ),
+ Text(
+ _manager.isRoomEnded
+ ? 'الغرفة منتهية'
+ : '${_manager.room.visibility == RoomVisibility.privateRoom ? "خاصة" : "عامة"} • ${_manager.participantCount} مشارك',
+ style: const TextStyle(fontSize: 11.5, color: Colors.black54),
+ ),
+ ],
+ ),
+ centerTitle: true,
+ actions: [
+ IconButton(
+ icon: const Icon(Icons.group_outlined),
+ tooltip: 'إدارة الغرفة والمشاركين',
+ onPressed: _showRoomManagementSheet,
+ ),
+ IconButton(
+ icon: const Icon(Icons.refresh),
+ tooltip: 'تحديث بيانات الغرفة',
+ onPressed: _manager.isInitializing ? null : _manager.initializeRoom,
+ ),
+ IconButton(
+ icon: const Icon(Icons.graphic_eq),
+ tooltip: 'إعدادات الصوت',
+ onPressed: _showAudioSettingsBottomSheet,
+ ),
+ ],
+ ),
+ body: Stack(
+ children: [
+ Padding(
+ padding: const EdgeInsets.all(16.0),
+ child: Column(
+ children: [
+ if (_manager.isInitializing)
+ const LinearProgressIndicator(minHeight: 2),
+ const SizedBox(height: 8),
+ Text(
+ _manager.isHost
+ ? 'وضع المشرف: اضغط على مقعد للجلوس أو الإخلاء، واضغط مطولاً للقفل/الكتم'
+ : 'وضع المستمع: اضغط على مقعد متاح لطلب الصعود أو على متحدث لإرسال هدية',
+ style: const TextStyle(fontSize: 13.5, fontWeight: FontWeight.w600),
+ textAlign: TextAlign.center,
+ ),
+ const SizedBox(height: 14),
+ // شبكة المقاعد التسعة مع عزل إعادة الرسم عبر ValueListenableBuilder لكل مقعد
+ Expanded(
+ child: GridView.builder(
+ itemCount: seats.length,
+ gridDelegate: const SliverGridDelegateWithFixedCrossAxisCount(
+ crossAxisCount: 3,
+ crossAxisSpacing: 14,
+ mainAxisSpacing: 14,
+ ),
+ itemBuilder: (context, index) {
+ final seat = seats[index];
+ final charmPoints = _manager.getCharmPointsForSeat(seat.id);
+ final audioNotifier = _manager.audioNotifierForSeat(seat.id);
+  
+ return GestureDetector(
+ onTap: () => _onSeatTap(seat),
+ onLongPress: () => _onSeatLongPress(seat),
+ child: ValueListenableBuilder<double>(
+ valueListenable: audioNotifier,
+ builder: (context, liveLevel, _) {
+ final isSpeaking =
+ seat.isOccupied && !seat.isMuted && liveLevel > 0.15;
+  
+ return AnimatedContainer(
+ duration: const Duration(milliseconds: 150),
+ decoration: BoxDecoration(
+ color: isSpeaking
+ ? Colors.green.shade50
+ : (seat.isOccupied
+ ? Colors.blue.shade50
+ : (seat.isLocked
+ ? Colors.red.shade50
+ : Colors.grey.shade200)),
+ borderRadius: BorderRadius.circular(12),
+ border: Border.all(
+ color: isSpeaking
+ ? Colors.green
+ : (seat.isOccupied
+ ? Colors.blue
+ : (seat.isLocked ? Colors.red.shade300 : Colors.grey)),
+ width: isSpeaking ? 2.5 : 2,
+ ),
+ ),
+ child: Column(
+ mainAxisAlignment: MainAxisAlignment.center,
+ children: [
+ SpeakingAvatarIndicator(
+ isOccupied: seat.isOccupied,
+ isMuted: seat.isMuted,
+ isLocked: seat.isLocked,
+ audioLevel: liveLevel,
+ onMicTap: () => _onToggleMic(seat),
+ ),
+ const SizedBox(height: 4),
+ Text(
+ seat.isOccupied
+ ? (seat.userName ?? 'مقبوض')
+ : (seat.isLocked
+ ? 'مقعد ${seat.id} (مقفل)'
+ : 'مقعد ${seat.id} (متاح)'),
+ maxLines: 1,
+ overflow: TextOverflow.ellipsis,
+ style: TextStyle(
+ fontSize: 12,
+ fontWeight: FontWeight.w600,
+ color: isSpeaking
+ ? Colors.green.shade900
+ : (seat.isOccupied
+ ? Colors.blue.shade900
+ : Colors.grey.shade700),
+ ),
+ ),
+ if (seat.isOccupied && charmPoints > 0)
+ Text(
+ '✨ $charmPoints',
+ style: TextStyle(
+ fontSize: 10.5,
+ fontWeight: FontWeight.bold,
+ color: Colors.amber.shade900,
+ ),
+ ),
+ ],
+ ),
+ );
+ },
+ ),
+ );
+ },
+ ),
+ ),
+ const Divider(),
+ // شريط التحكم السفلي الموحد
+ Wrap(
+ spacing: 8,
+ runSpacing: 8,
+ alignment: WrapAlignment.center,
+ children: [
+ if (_manager.isHost)
+ ElevatedButton.icon(
+ onPressed: _showRequestsBottomSheet,
+ icon: Badge(
+ label: Text('${seatRequests.length}'),
+ isLabelVisible: seatRequests.isNotEmpty,
+ child: const Icon(Icons.pan_tool),
+ ),
+ label: const Text('طلبات الصعود'),
+ style: ElevatedButton.styleFrom(
+ backgroundColor: Colors.orange.shade700,
+ ),
+ )
+ else
+ ElevatedButton.icon(
+ onPressed: (_manager.isCurrentUserOnSeat ||
+ _manager.isRoomEnded ||
+ _manager.isUserHandRaiseBlocked(_manager.currentUserId))
+ ? null
+ : () => _manager.toggleRaiseHand(),
+ icon: Icon(
+ _manager.hasPendingSeatRequest
+ ? Icons.cancel_schedule_send
+ : Icons.pan_tool,
+ ),
+ label: Text(
+ _manager.hasPendingSeatRequest ? 'إلغاء الطلب' : 'طلب صعود',
+ ),
+ style: ElevatedButton.styleFrom(
+ backgroundColor: _manager.hasPendingSeatRequest
+ ? Colors.amber.shade800
+ : Colors.blue,
+ ),
+ ),
+ ElevatedButton.icon(
+   onPressed: _showChatBottomSheet,
+   icon: Badge(
+     label: Text('$unreadChatCount'),
+     isLabelVisible: unreadChatCount > 0,
+     child: const Icon(Icons.chat),
+   ),
+   label: const Text('الدردشة النصية'),
+ ),
+ GamesHubLaunchButton(controller: _gamesHubController),
+ ElevatedButton.icon(
+ onPressed: _leaveRoom,
+ icon: const Icon(Icons.exit_to_app),
+ label: const Text('مغادرة'),
+ style: ElevatedButton.styleFrom(
+ backgroundColor: Colors.red.shade400,
+ ),
+ ),
+ ],
+ ),
+ ],
+ ),
+ ),
+ // بانر متحرك عند إرسال أو استقبال هدية
+ if (_activeGiftBanner != null)
+   Positioned(
+     top: 12,
+     left: 16,
+     right: 16,
+     child: Material(
+       elevation: 6,
+       borderRadius: BorderRadius.circular(24),
+       color: _activeGiftBanner!.gift.accentColor,
+       child: Padding(
+         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+         child: Row(
+           mainAxisAlignment: MainAxisAlignment.center,
+           children: [
+             Text(
+               _activeGiftBanner!.gift.emoji,
+               style: const TextStyle(fontSize: 22),
+             ),
+             const SizedBox(width: 8),
+             Flexible(
+               child: Text(
+                 '${_activeGiftBanner!.senderName} أرسل ${_activeGiftBanner!.gift.name} ×${_activeGiftBanner!.quantity} إلى ${_activeGiftBanner!.receiverName}',
+                 maxLines: 1,
+                 overflow: TextOverflow.ellipsis,
+                 style: const TextStyle(
+                   color: Colors.white,
+                   fontWeight: FontWeight.bold,
+                 ),
+               ),
+             ),
+           ],
+         ),
+       ),
+     ),
+   ),
+ // بانر متحرك عند الفوز في ألعاب الحظ أو ماكس الحظ
+ if (_activeGameBanner != null)
+   Positioned(
+     top: _activeGiftBanner != null ? 64 : 12,
+     left: 16,
+     right: 16,
+     child: Material(
+       elevation: 6,
+       borderRadius: BorderRadius.circular(24),
+       color: Colors.deepPurple.shade700,
+       child: Padding(
+         padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 10),
+         child: Row(
+           mainAxisAlignment: MainAxisAlignment.center,
+           children: [
+             const Text('ð°', style: TextStyle(fontSize: 20)),
+             const SizedBox(width: 8),
+             Flexible(
+               child: Text(
+                 '${_activeGameBanner!.playerName} ربح ${_activeGameBanner!.payoutCoins} عملة في ${_activeGameBanner!.gameName}!',
+                 maxLines: 1,
+                 overflow: TextOverflow.ellipsis,
+                 style: const TextStyle(
+                   color: Colors.white,
+                   fontWeight: FontWeight.bold,
+                 ),
+               ),
+             ),
+           ],
+         ),
+        ),
+      ),
+    ),
+  ],
+  ),
+  );
+ }
+}
